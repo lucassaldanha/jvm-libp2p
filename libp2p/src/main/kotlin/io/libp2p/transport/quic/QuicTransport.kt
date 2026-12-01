@@ -58,6 +58,11 @@ internal fun holePunchIdentityMatches(expected: PeerId, actual: PeerId): Boolean
  * Security and multiplexing are native to QUIC — no separate Noise/TLS negotiation
  * or Yamux/Mplex negotiation is performed. Only `/quic-v1` multiaddrs are supported.
  *
+ * [certAlgorithm] selects the key algorithm of the ephemeral self-signed certificate that carries
+ * the libp2p host key; both choices offered by [ECDSA] and [Ed25519] are usable, and a peer may
+ * present either. Note that it is independent of the libp2p host key type, which can be any type
+ * [io.libp2p.security.tls.buildCert] can sign with.
+ *
  * **Private networks (PSK) are not supported.** QUIC's mandatory TLS 1.3 cannot be
  * replaced with a pre-shared key scheme. Do not configure a PSK alongside this transport.
  */
@@ -164,6 +169,54 @@ class QuicTransport(
     private var incomingMultistreamProtocol: MultistreamProtocol by lazyVar { multistreamProtocol }
 
     companion object {
+        /**
+         * The key type a JDK [javax.net.ssl.X509KeyManager] files an Ed25519 entry under, and so the
+         * type Netty's BoringSSL certificate callback must ask for to find our Ed25519 certificate.
+         */
+        private const val ED25519_KEY_TYPE = "EdDSA"
+
+        /**
+         * Server-side `authMethod -> key type` mapping for Ed25519 certificates. The callback walks
+         * the key-exchange names of the configured ciphers and looks each one up here, so every name
+         * Netty's own default map knows (plus "GENERIC", the name BoringSSL gives TLS 1.3 ciphers)
+         * has to resolve to the Ed25519 key type.
+         */
+        private val ED25519_SERVER_KEY_TYPES: Map<String, String> = listOf(
+            "RSA",
+            "DHE_RSA",
+            "ECDHE_RSA",
+            "ECDHE_ECDSA",
+            "ECDH_RSA",
+            "ECDH_ECDSA",
+            "DH_RSA",
+            "GENERIC"
+        ).associateWith { ED25519_KEY_TYPE }
+
+        /** Client-side key types offered to the key manager when using an Ed25519 certificate. */
+        private val ED25519_CLIENT_KEY_TYPES: Set<String> = setOf(ED25519_KEY_TYPE)
+
+        /**
+         * Signature algorithms advertised and used for the QUIC TLS handshake. BoringSSL leaves
+         * `ed25519` out of its defaults for both signing and verifying, so without this an Ed25519
+         * certificate has nothing to sign with and a peer presenting one is refused
+         * (NO_COMMON_SIGNATURE_ALGORITHMS). The libp2p TLS specification explicitly permits Ed25519
+         * certificates, so this is set on every connection regardless of [certAlgorithm]: it is what
+         * lets us accept an Ed25519-certificate peer, not just present one. BoringSSL's usual
+         * algorithms follow, so ECDSA and RSA peers are unaffected.
+         */
+        private val SIGNATURE_ALGORITHMS: Array<String> = arrayOf(
+            "ed25519",
+            "ecdsa_secp256r1_sha256",
+            "ecdsa_secp384r1_sha384",
+            "ecdsa_secp521r1_sha512",
+            "rsa_pss_rsae_sha256",
+            "rsa_pss_rsae_sha384",
+            "rsa_pss_rsae_sha512",
+            "rsa_pkcs1_sha256",
+            "rsa_pkcs1_sha384",
+            "rsa_pkcs1_sha512"
+        )
+
         @JvmStatic
         @JvmOverloads
         fun Ed25519(k: PrivKey, p: List<ProtocolBinding<*>>, config: QuicConfig = QuicConfig()): QuicTransport {
@@ -471,7 +524,7 @@ class QuicTransport(
         val javaPrivateKey = getJavaKey(connectionKeys.first)
         val cert = buildCert(localKey, connectionKeys.first)
         logger.trace("Building {} keys and cert for peer id {}", certAlgorithm, PeerId.fromPubKey(localKey.publicKey()))
-        return (
+        val builder = (
             if (isClient) {
                 QuicSslContextBuilder.forClient().keyManager(javaPrivateKey, null, cert)
             } else {
@@ -484,7 +537,22 @@ class QuicTransport(
             // carry no hostname: the peer is authenticated by the libp2p extension in
             // Libp2pTrustManager, so hostname verification must stay off.
             .endpointIdentificationAlgorithm(null)
-            .build()
+            .option(BoringSSLContextOption.SIGNATURE_ALGORITHMS, SIGNATURE_ALGORITHMS)
+
+        if (certAlgorithm != "ECDSA") {
+            // Netty's BoringSSL certificate callback picks our key material out of a JDK
+            // KeyManager by *key type*, and its built-in type lists only cover RSA and EC
+            // (RSA, DH_RSA, EC, EC_RSA, EC_EC). A JDK KeyManager files an Ed25519 entry under
+            // "EdDSA", so with an Ed25519 certificate no alias is ever matched: the server fails
+            // the handshake with CERT_CB_ERROR (sending nothing, so the peer just times out) and
+            // the client silently sends an empty certificate, which a REQUIRE-clientAuth peer
+            // then rejects. Widening both type lists to "EdDSA" is what makes Ed25519
+            // certificates usable; BoringSSL itself signs and verifies Ed25519 fine.
+            builder.option(BoringSSLContextOption.SERVER_KEY_TYPES, ED25519_SERVER_KEY_TYPES)
+            builder.option(BoringSSLContextOption.CLIENT_KEY_TYPES, ED25519_CLIENT_KEY_TYPES)
+        }
+
+        return builder.build()
     }
 
     fun serverTransportBuilder(
@@ -580,7 +648,15 @@ class QuicTransport(
 
                             @Deprecated("Deprecated in Java")
                             override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-                                logger.error("An error during handshake", cause)
+                                // A failed inbound handshake is the remote peer's problem, not a
+                                // local error, and any peer can trigger it at will, so warn rather
+                                // than error. The dialer only sees a timeout, so this is the one
+                                // place the real cause is recorded: name the peer it came from.
+                                logger.warn(
+                                    "Inbound QUIC handshake failed (remote={}), closing",
+                                    ctx.channel().remoteAddress(),
+                                    cause
+                                )
                                 ctx.close()
                             }
                         }
