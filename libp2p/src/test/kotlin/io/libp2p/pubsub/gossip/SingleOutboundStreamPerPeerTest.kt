@@ -169,6 +169,39 @@ class SingleOutboundStreamPerPeerTest {
     }
 
     @Test
+    fun `opens the stream over a new connection once the router closed ours without dropping it`() {
+        val conn1 = newConnection()
+        outboundStreams.handleConnection(conn1)
+        streamReady()
+
+        // Like the router rejecting ours for a gossip stream opened through Host.newStream
+        attempts[0].stream.close()
+        val conn2 = newConnection()
+        outboundStreams.handleConnection(conn2)
+        assertThat(openedOn).containsExactly(conn1, conn2)
+
+        // A late drop of the closed stream doesn't open another one
+        streamDropped(index = 0)
+        assertThat(openedOn).containsExactly(conn1, conn2)
+    }
+
+    @Test
+    fun `opens the stream once the peer opens one to us after the router closed ours without dropping it`() {
+        val conn1 = newConnection()
+        val conn2 = newConnection()
+        outboundStreams.handleConnection(conn1)
+        outboundStreams.handleConnection(conn2)
+        streamReady()
+
+        attempts[0].stream.close()
+        outboundStreams.inboundStreamReady(newStream(conn2))
+        assertThat(openedOn).containsExactly(conn1, conn2)
+
+        streamDropped(index = 0)
+        assertThat(openedOn).containsExactly(conn1, conn2)
+    }
+
+    @Test
     fun `retries a stream the router couldn't be handed once it was ready`() {
         val conn = newConnection()
         outboundStreams.handleConnection(conn)
