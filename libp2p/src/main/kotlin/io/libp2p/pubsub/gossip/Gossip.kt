@@ -25,9 +25,9 @@ class Gossip @JvmOverloads constructor(
     private val logger = LoggerFactory.getLogger(Gossip::class.java)
 
     // A failed negotiation fails the controller, with NoSuchRemoteProtocolException if the peer
-    // doesn't speak gossip. A binding of its own tells the stream of this attempt apart from any
-    // other gossip stream to the peer. The router's clock is read on each use rather than here,
-    // so a router mocked without one still builds.
+    // doesn't speak gossip. The binding of its own is the only way an outbound stream reaches the
+    // router, see initChannel. The router's clock is read on each use rather than here, so a
+    // router mocked without one still builds.
     private val outboundStreams = SingleOutboundStreamPerPeer(
         router::scheduleOnEventThread,
         { router.currentTimeSupplier() }
@@ -41,9 +41,11 @@ class Gossip @JvmOverloads constructor(
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
             // Ready before the router sees the stream, as it may drop it right away. Failing to hand
             // it over then ends the attempt as a drop of the stream.
+            logger.trace("Gossip outbound stream - selected protocol: {}", selectedProtocol)
             onReady(ch as Stream)
             return try {
-                this@Gossip.initChannel(ch, selectedProtocol)
+                router.addPeerWithDebugHandler(ch, debugGossipHandler)
+                CompletableFuture.completedFuture(Unit)
             } catch (e: Throwable) {
                 // Any failure, Errors included, as the attempt is over and nothing else reopens it
                 ch.close()
@@ -96,13 +98,26 @@ class Gossip @JvmOverloads constructor(
 
     override fun handleConnection(conn: Connection) = outboundStreams.handleConnection(conn)
 
+    /**
+     * Hands a gossip stream the peer opened to us to the router. One we opened, through
+     * [io.libp2p.core.Host.newStream] or [dial], is refused and closed: Gossip opens its outbound
+     * stream to each peer it is connected to by itself, and the router keeps a single one per peer,
+     * so another one would get ours rejected, or be rejected itself. Connect to the peer instead.
+     * Only streams added to the router directly, through [GossipRouter.addPeer], bypass this.
+     */
     override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
         logger.trace("Gossip initChannel - selected protocol: {}", selectedProtocol)
         val stream = ch as Stream
-        router.addPeerWithDebugHandler(stream, debugGossipHandler)
-        if (!stream.isInitiator) {
-            outboundStreams.inboundStreamReady(stream)
+        if (stream.isInitiator) {
+            stream.close()
+            return CompletableFuture.failedFuture(
+                UnsupportedOperationException(
+                    "Gossip opens its outbound streams itself, connect to the peer instead of opening one"
+                )
+            )
         }
+        router.addPeerWithDebugHandler(stream, debugGossipHandler)
+        outboundStreams.inboundStreamReady(stream)
         return CompletableFuture.completedFuture(Unit)
     }
 }

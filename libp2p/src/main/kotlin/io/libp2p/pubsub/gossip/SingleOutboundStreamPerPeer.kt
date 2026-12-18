@@ -6,7 +6,6 @@ import io.libp2p.core.NoSuchRemoteProtocolException
 import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.types.hasCauseOfType
-import io.libp2p.transport.implementation.P2PChannelOverNetty
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
@@ -28,10 +27,10 @@ import java.util.concurrent.CompletableFuture
  * reconnected, is ignored. A reopen tries the peer's connections in turn, starting after the one the
  * previous attempt was made on, which may well be on its way out without being closed yet.
  *
- * The router closes our stream without dropping it when it rejects it for an outbound stream the
- * peer already has, such as a gossip stream opened through Host.newStream. No drop reopens it then,
- * but a new connection to the peer ([handleConnection]) or a stream the peer opens to us
- * ([inboundStreamReady]) does, as for a peer without a stream.
+ * [Gossip] refuses outbound gossip streams it didn't open through [streamOpener], so the router
+ * never holds another outbound stream to the peer and never rejects ours for one. A stream added to
+ * the router directly, through [GossipRouter.addPeer], is outside that: the router may then close
+ * ours without dropping it, and it isn't reopened until the peer has no connection left.
  *
  * Reopening only once the router has dropped the peer, rather than as soon as our stream closes,
  * matters: dropping the peer closes its inbound stream too, and the remote reopens its outbound
@@ -123,14 +122,11 @@ internal class SingleOutboundStreamPerPeer(
         val attemptId = synchronized(peers) {
             peer = peers.getOrPut(peerId) { Peer(peerId) }
             peer.connections += conn
-            if (peer.protocolUnsupported || peer.outbound == Outbound.OPENING ||
-                (peer.outbound == Outbound.OPEN && !hasDeadStream(peer))
-            ) {
+            if (peer.protocolUnsupported || peer.outbound == Outbound.OPENING || peer.outbound == Outbound.OPEN) {
                 null
             } else {
                 // Makes a pending retry stale
                 peer.outbound = Outbound.OPENING
-                peer.stream = null
                 peer.nextConnectionIndex = peer.connections.size
                 ++peer.attemptId
             }
@@ -175,12 +171,11 @@ internal class SingleOutboundStreamPerPeer(
             if (peer.outbound == Outbound.OPENING) {
                 peer.inboundDuringAttemptId = peer.attemptId
             }
-            if (peer.outbound != Outbound.NONE && !hasDeadStream(peer)) return
+            if (peer.outbound != Outbound.NONE) return
             conn = preferredAliveConnection(peer, stream.connection)
                 ?: nextAliveConnection(peer)
                 ?: return
             peer.outbound = Outbound.OPENING
-            peer.stream = null
             ++peer.attemptId
         }
         logger.debug("Opening an outbound stream to {} which opened one to us", peer.id)
@@ -284,14 +279,6 @@ internal class SingleOutboundStreamPerPeer(
         openStream(peer, conn, attemptId)
     }
 
-    /**
-     * With the lock held, whether [Peer.stream] was handed to the router and is closed already. The
-     * router may never drop it, as when it rejected it for an outbound stream the peer has already,
-     * so the peer is taken as having no stream. A drop of it arriving later is ignored, as it's no
-     * longer the stream of the current attempt.
-     */
-    private fun hasDeadStream(peer: Peer) = peer.outbound == Outbound.OPEN && peer.stream?.isClosed == true
-
     /** With the lock held */
     private fun isCurrent(peer: Peer, outbound: Outbound, attemptId: Long) =
         peers[peer.id] === peer && peer.outbound == outbound && peer.attemptId == attemptId
@@ -320,14 +307,6 @@ internal class SingleOutboundStreamPerPeer(
     }
 
     private val Connection.remotePeerId: PeerId get() = secureSession().remoteId
-
-    /**
-     * Read from the Netty channel when there is one: its close future is done as soon as the channel
-     * closes, while [Stream.closeFuture] is completed by a listener on it, which runs on the
-     * channel's event loop and may not have run yet when read from another thread.
-     */
-    private val Stream.isClosed: Boolean
-        get() = (this as? P2PChannelOverNetty)?.nettyChannel?.closeFuture()?.isDone ?: closeFuture().isDone
 
     companion object {
         private val logger = LoggerFactory.getLogger(SingleOutboundStreamPerPeer::class.java)

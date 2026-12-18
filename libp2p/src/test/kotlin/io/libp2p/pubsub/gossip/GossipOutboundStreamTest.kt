@@ -1,6 +1,5 @@
 package io.libp2p.pubsub.gossip
 
-import io.libp2p.core.Connection
 import io.libp2p.core.Host
 import io.libp2p.core.P2PChannel
 import io.libp2p.core.Stream
@@ -16,7 +15,6 @@ import io.libp2p.security.noise.NoiseXXSecureChannel
 import io.libp2p.transport.tcp.TcpTransport
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
-import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterEach
@@ -110,9 +108,8 @@ class GossipOutboundStreamTest {
         @Suppress("UNCHECKED_CAST")
         remoteHost.addProtocolHandler(remoteGossip as ProtocolBinding<Any>)
 
-        val remoteConnection = remoteHost.network.connections.single()
-        remoteHost.newStream<Unit>(remoteGossip.protocolDescriptor.announceProtocols, remoteConnection)
-            .controller.get(5, TimeUnit.SECONDS)
+        // Like the remote's Gossip handling the connection once registered
+        remoteGossip.handleConnection(remoteHost.network.connections.single())
 
         waitFor {
             remoteRouter.submitOnEventThread {
@@ -125,109 +122,38 @@ class GossipOutboundStreamTest {
     }
 
     @Test
-    fun `gossip doesn't take another gossip stream to the peer for the one it is opening`() {
-        // Holds the negotiation of the first stream gossipHost opens by dropping what it reads
-        val heldStream = CompletableFuture<Stream>()
-        startHosts { +Gossip() }
-        remoteHost.addStreamVisitor { stream ->
-            if (!stream.isInitiator && heldStream.complete(stream)) {
-                stream.pushHandler(DropInbound())
-            }
-        }
-        val connection = connect()
-        heldStream.get(5, TimeUnit.SECONDS)
-
-        // A gossip stream opened by someone else, which the router then drops
-        val (otherStream, otherController) =
-            gossipHost.newStream<Unit>(gossip.protocolDescriptor.announceProtocols, connection)
-        otherController.get(5, TimeUnit.SECONDS)
-        Thread.sleep(200)
-        otherStream.get().close().get(5, TimeUnit.SECONDS)
-
-        // The stream being opened is still held, well within its negotiation time limit
-        Thread.sleep(SingleOutboundStreamPerPeer.FIRST_RETRY_DELAY.toMillis() + 500)
-        assertThat(streamsOpenedToRemoteHost.get()).isEqualTo(2)
-    }
-
-    @Test
-    fun `gossip opens the stream over a new connection after the router rejected ours for another one`() {
+    fun `gossip refuses a gossip stream it didn't open itself`() {
         val negotiated = AtomicInteger()
         startHosts { +AcceptingGossipProtocol(negotiated) }
-        rejectOurStreamForAnotherOne(negotiated)
-
-        dialAdditionalConnection()
-
-        waitFor { negotiated.get() == 3 }
-    }
-
-    @Test
-    fun `gossip opens the stream once the peer opens one to us after the router rejected ours for another one`() {
-        val negotiated = AtomicInteger()
-        startHosts { +AcceptingGossipProtocol(negotiated) }
-        val connection = rejectOurStreamForAnotherOne(negotiated)
-
-        val remoteConnection = remoteHost.network.connections.single()
-        remoteHost.newStream<Unit>(gossip.protocolDescriptor.announceProtocols, remoteConnection)
-            .controller.get(5, TimeUnit.SECONDS)
-
-        waitFor { negotiated.get() == 3 }
-        assertThat(connection.closeFuture()).isNotDone
-    }
-
-    /**
-     * Gets our stream rejected for a gossip stream opened through [Host.newStream], which the
-     * router already took as the peer's outbound stream, then closes that other stream so that the
-     * router drops the peer without ever dropping our stream.
-     *
-     * @return the connection the streams went over
-     */
-    private fun rejectOurStreamForAnotherOne(negotiated: AtomicInteger): Connection {
-        // Holds the negotiation of our stream until the other stream is in the router
+        // Holds the negotiation of our own stream, so that the other one would reach the router first
         val heldStream = HoldInbound()
-        val streamsToRemote = CopyOnWriteArrayList<Stream>()
         remoteHost.addStreamVisitor { stream ->
-            if (!stream.isInitiator) {
-                streamsToRemote += stream
-                if (streamsToRemote.size == 1) stream.pushHandler(heldStream)
-            }
+            if (!stream.isInitiator && !heldStream.isAdded) stream.pushHandler(heldStream)
         }
         val connection = connect()
         waitFor { heldStream.isAdded }
 
         val (otherStream, otherController) =
             gossipHost.newStream<Unit>(gossip.protocolDescriptor.announceProtocols, connection)
-        otherController.get(5, TimeUnit.SECONDS)
-        waitFor { routerOutboundStream() === otherStream.get() }
+        assertThatThrownBy { otherController.get(5, TimeUnit.SECONDS) }
+            .hasRootCauseInstanceOf(UnsupportedOperationException::class.java)
+        waitFor { otherStream.get().closeFuture().isDone }
+        assertThat(routerOutboundStream()).isNull()
 
+        // Our own stream then becomes the peer's outbound stream, and stays so
         heldStream.release()
-        waitFor { negotiated.get() == 2 }
-        // The router rejects ours as a duplicate and closes it
-        waitFor { streamsToRemote[0].closeFuture().isDone }
-        assertThat(routerOutboundStream()).isSameAs(otherStream.get())
-
-        otherStream.get().close().get(5, TimeUnit.SECONDS)
-        waitFor { router.submitOnEventThread { router.peers.isEmpty() }.get(5, TimeUnit.SECONDS) }
-        // Nothing reopens our stream by itself, as the router never dropped it
+        waitFor { routerOutboundStream() != null }
         Thread.sleep(500)
+        val outbound = routerOutboundStream()
+        assertThat(outbound).isNotNull.isNotSameAs(otherStream.get())
+        assertThat(outbound!!.closeFuture()).isNotDone
         assertThat(negotiated.get()).isEqualTo(2)
-        return connection
+        assertThat(connection.closeFuture()).isNotDone
     }
 
     private fun routerOutboundStream(): Stream? =
         router.submitOnEventThread { router.peers.singleOrNull()?.getOutboundHandler()?.stream }
             .get(5, TimeUnit.SECONDS)
-
-    /**
-     * [io.libp2p.core.Network.connect] reuses an existing connection, so a second one to the same
-     * peer has to be dialed via the transport directly.
-     */
-    private fun dialAdditionalConnection(): Connection {
-        val addr = remoteHost.listenAddresses()[0]
-        val transport = gossipHost.network.transports.first { it.handles(addr) }
-        val connection = transport.dial(addr, gossipHost.network.connectionHandler).get(10, TimeUnit.SECONDS)
-        waitFor { remoteHost.network.connections.count { it.secureSession().remoteId == gossipHost.peerId } == 2 }
-        return connection
-    }
 
     @Test
     fun `gossip reopens the stream when the router couldn't be handed it`() {
@@ -329,12 +255,6 @@ class GossipOutboundStreamTest {
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
             if (!ch.isInitiator) negotiated.incrementAndGet()
             return CompletableFuture.completedFuture(Unit)
-        }
-    }
-
-    private class DropInbound : ChannelInboundHandlerAdapter() {
-        override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-            ReferenceCountUtil.release(msg)
         }
     }
 
